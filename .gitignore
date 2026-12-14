@@ -1,0 +1,9 @@
+.env
+cache.db
+history.db
+__pycache__/
+*.pyc
+venv/
+reports/
+*.swp
+fly.toml.save
