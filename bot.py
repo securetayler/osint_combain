@@ -1,13 +1,15 @@
 import os
 import asyncio
+import json
 import logging
 import sqlite3
+import time
+from pathlib import Path
 from fastapi import FastAPI, Request, Response
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, Update, KeyboardButton
 from aiogram.utils.keyboard import ReplyKeyboardBuilder
 from aiogram.filters import CommandStart, Command
-from aiogram.fsm.context import FSMContext
 from contextlib import asynccontextmanager
 
 from config import BOT_TOKEN, ACCESS_PASSWORD, is_allowed
@@ -16,20 +18,84 @@ from agent import osint_search, init_cache
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-pending_actions = {}
-MENU_BUTTONS = {"👤 Никнейм", "📧 Email", "📱 Телефон", "🌐 Домен/IP", "📜 История", "🛡 OpSec", "❓ Помощь"}
+# === НАДЕЖНОЕ ХРАНИЛИЩЕ (с блокировками записи) ===
+STATE_FILE = Path("user_states.json")
+BLOCK_FILE = Path("user_blocks.json")
+
+def read_json(path):
+    if path.exists():
+        try:
+            return json.loads(path.read_text())
+        except:
+            return {}
+    return {}
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False))
+
+def get_state(uid):
+    return read_json(STATE_FILE).get(str(uid))
+
+def set_state(uid, state):
+    data = read_json(STATE_FILE)
+    data[str(uid)] = state
+    write_json(STATE_FILE, data)
+
+def clear_state(uid):
+    data = read_json(STATE_FILE)
+    data.pop(str(uid), None)
+    write_json(STATE_FILE, data)
+
+def is_blocked(uid):
+    blocks = read_json(BLOCK_FILE)
+    b = blocks.get(str(uid))
+    if not b: return False, ""
+    if time.time() < b.get("expires", 0):
+        rem = int((b["expires"] - time.time()) / 3600)
+        return True, f"{rem} ч."
+    # Блок истек
+    blocks.pop(str(uid), None)
+    write_json(BLOCK_FILE, blocks)
+    return False, ""
+
+def block_user(uid):
+    blocks = read_json(BLOCK_FILE)
+    blocks[str(uid)] = {"expires": time.time() + 48*3600, "fails": 3}
+    write_json(BLOCK_FILE, blocks)
+
+def add_fail(uid):
+    blocks = read_json(BLOCK_FILE)
+    u = str(uid)
+    if u not in blocks: blocks[u] = {"fails": 0, "expires": 0}
+    blocks[u]["fails"] = blocks[u].get("fails", 0) + 1
+    write_json(BLOCK_FILE, blocks)
+    return blocks[u]["fails"]
+
+def reset_fails(uid):
+    blocks = read_json(BLOCK_FILE)
+    u = str(uid)
+    if u in blocks:
+        blocks[u]["fails"] = 0
+        write_json(BLOCK_FILE, blocks)
+
+MENU = ["👤 Никнейм", "📧 Email", "📱 Телефон", "🌐 Домен/IP", "📜 История", "🛡 OpSec", "❓ Помощь"]
+KEYBOARD = ReplyKeyboardBuilder()
+KEYBOARD.row(KeyboardButton(text="👤 Никнейм"), KeyboardButton(text="📧 Email"))
+KEYBOARD.row(KeyboardButton(text="📱 Телефон"), KeyboardButton(text="🌐 Домен/IP"))
+KEYBOARD.row(KeyboardButton(text="📜 История"), KeyboardButton(text="🛡 OpSec"))
+KEYBOARD.row(KeyboardButton(text="❓ Помощь"))
+KB = KEYBOARD.as_markup(resize_keyboard=True)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    bot_instance = app.state.bot
+    bot = app.state.bot
     url = os.environ.get("RENDER_EXTERNAL_URL", "")
     if url:
-        webhook_url = f"{url}/{BOT_TOKEN}"
-        await bot_instance.set_webhook(webhook_url)
-        logger.info(f"✅ Webhook установлен: {webhook_url}")
-    logger.info("🚀 LEGAL OSINT COMBAIН v5.3 запущен")
+        await bot.set_webhook(f"{url}/{BOT_TOKEN}")
+        logger.info(f"✅ Webhook: {url}/{BOT_TOKEN[:10]}...")
+    logger.info("🚀 OSINT v5.6 STARTED")
     yield
-    await bot_instance.session.close()
+    await bot.session.close()
 
 app = FastAPI(lifespan=lifespan)
 bot = Bot(token=BOT_TOKEN)
@@ -37,177 +103,135 @@ dp = Dispatcher()
 app.state.bot = bot
 init_cache()
 
-async def auto_delete(msg: Message, delay: int = 300):
+async def delete_later(msg, sec=300):
     try:
-        await asyncio.sleep(delay)
+        await asyncio.sleep(sec)
         await msg.delete()
-    except Exception:
-        pass
-
-def schedule_delete(msg: Message, delay: int = 300):
-    asyncio.create_task(auto_delete(msg, delay))
-
-def get_main_keyboard():
-    b = ReplyKeyboardBuilder()
-    b.row(KeyboardButton(text="👤 Никнейм"), KeyboardButton(text="📧 Email"))
-    b.row(KeyboardButton(text="📱 Телефон"), KeyboardButton(text="🌐 Домен/IP"))
-    b.row(KeyboardButton(text="📜 История"), KeyboardButton(text="🛡 OpSec"))
-    b.row(KeyboardButton(text="❓ Помощь"))
-    return b.as_markup(resize_keyboard=True)
+    except: pass
 
 @dp.message(CommandStart())
-async def cmd_start(message: Message):
-    msg = await message.answer(
-        "🕵️ **LEGAL OSINT COMBAIН v5.3**\n\n"
-        "🔒 Запросы под паролем\n"
-        "🗑 Сообщения удаляются через 5 мин\n"
-        "🧠 AI ищет по всему интернету\n\n"
-        "Выбери модуль:",
-        reply_markup=get_main_keyboard(),
-        parse_mode="Markdown",
-    )
-    schedule_delete(msg)
+async def start(m: Message):
+    clear_state(m.from_user.id)
+    await m.answer("🕵️ **OSINT COMBAIН v5.6**\n\nВыбери модуль:", reply_markup=KB, parse_mode="Markdown")
 
-# === УПРОЩЕННАЯ ЛОГИКА ПАРОЛЯ (БЕЗ FSM) ===
-@dp.message(F.text.in_(list(MENU_BUTTONS)))
-async def menu_handler(message: Message):
-    text = message.text
-    if text == "🛡 OpSec":
-        msg = await message.answer("🛡 Используй уникальные пароли и 2FA.")
-        schedule_delete(msg)
-        return
-    if text == "❓ Помощь":
-        msg = await message.answer("📖 Нажми кнопку → введи пароль → введи данные.")
-        schedule_delete(msg)
-        return
-    if text == "📜 История":
-        # Для истории тоже нужен пароль, но обработаем отдельно
-        pending_actions[message.from_user.id] = "history_pw"
-        msg = await message.answer("🔒 **Введите пароль для истории:**", parse_mode="Markdown")
-        schedule_delete(msg)
-        return
+@dp.message(Command("cancel"))
+async def cancel(m: Message):
+    clear_state(m.from_user.id)
+    await m.answer("✅ Сброшено.", reply_markup=KB)
+
+@dp.message(F.text.in_(MENU))
+async def menu_click(m: Message):
+    uid = m.from_user.id
+    txt = m.text
     
-    # Для всех остальных модулей
-    action_map = {
-        "👤 Никнейм": "username", "📧 Email": "email",
-        "📱 Телефон": "phone", "🌐 Домен/IP": "domain"
-    }
-    pending_actions[message.from_user.id] = action_map.get(text, "username")
-    msg = await message.answer("🔒 **Введите пароль доступа:**", parse_mode="Markdown")
-    schedule_delete(msg)
+    blocked, time_str = is_blocked(uid)
+    if blocked:
+        await m.answer(f"🚫 БЛОК: {time_str}", reply_markup=KB)
+        return
+
+    clear_state(uid)
+    reset_fails(uid)
+
+    if txt == "🛡 OpSec":
+        await m.answer("🛡 Используй 2FA и уникальные пароли.", reply_markup=KB)
+        return
+    if txt == "❓ Помощь":
+        await m.answer("📖 Меню → Пароль → Данные.\n⚠️ 3 ошибки = бан 48ч.", reply_markup=KB)
+        return
+    if txt == "📜 История":
+        try:
+            conn = sqlite3.connect("cache.db")
+            rows = conn.execute("SELECT query, created_at FROM cache ORDER BY rowid DESC LIMIT 10").fetchall()
+            conn.close()
+            text = "📜 **История:**\n\n" + "\n".join([f"{i}. `{r[0]}`" for i,r in enumerate(rows,1)]) if rows else "📭 Пусто."
+        except Exception as e:
+            text = f"❌ {e}"
+        await m.answer(text, reply_markup=KB, parse_mode="Markdown")
+        return
+
+    # Запрос поиска
+    action_map = {"👤 Никнейм": "user", "📧 Email": "email", "📱 Телефон": "phone", "🌐 Домен/IP": "domain"}
+    set_state(uid, {"step": "pass", "act": action_map.get(txt, "user")})
+    await m.answer("🔒 **Пароль:**", reply_markup=KB, parse_mode="Markdown")
 
 @dp.message(F.text)
-async def catch_all(message: Message):
-    uid = message.from_user.id
-    text = message.text.strip()
+async def handler(m: Message):
+    uid = m.from_user.id
+    txt = m.text.strip()
     
-    # 1. Проверяем, ждем ли мы пароль
-    if uid in pending_actions and pending_actions[uid].endswith("_pw"):
-        if text == ACCESS_PASSWORD:
-            pending_actions.pop(uid)
-            # Показываем историю
-            try:
-                conn = sqlite3.connect("cache.db")
-                rows = conn.execute('SELECT query, created_at FROM cache ORDER BY created_at DESC LIMIT 10').fetchall()
-                conn.close()
-                if not rows:
-                    out = "📭 История пуста."
-                else:
-                    out = "📜 **Последние запросы:**\n\n"
-                    for i, (q, ts) in enumerate(rows, 1):
-                        out += f"{i}. `{q}`\n   🕐 {ts[:16]}\n\n"
-            except Exception as e:
-                out = f"❌ Ошибка: {e}"
-            msg = await message.answer(out, parse_mode="Markdown")
-            schedule_delete(msg)
-        else:
-            msg = await message.answer("❌ Неверный пароль.")
-            pending_actions.pop(uid)
-            schedule_delete(msg)
+    blocked, time_str = is_blocked(uid)
+    if blocked:
+        await m.answer(f"🚫 БЛОК: {time_str}", reply_markup=KB)
         return
 
-    if uid in pending_actions:
-        action = pending_actions.pop(uid)
-        if text == ACCESS_PASSWORD:
-            prompts = {
-                "username": "✅ Пароль принят.\n\nВведите **никнейм**:",
-                "email": "✅ Пароль принят.\n\nВведите **email**:",
-                "phone": "✅ Пароль принят.\n\nВведите **номер телефона**:",
-                "domain": "✅ Пароль принят.\n\nВведите **домен или IP**:",
-            }
-            msg = await message.answer(prompts.get(action, "✅ Принят.\n\nВведите данные:"), parse_mode="Markdown")
-            # Сохраняем, что теперь ждем данные
-            pending_actions[uid] = f"data_{action}"
-            schedule_delete(msg)
+    state = get_state(uid)
+    
+    # ЕСЛИ НЕТ СОСТОЯНИЯ - ИГНОРИМ (или можно сделать авто-старт)
+    if not state:
+        return 
+
+    # ШАГ 1: ПАРОЛЬ
+    if state.get("step") == "pass":
+        if txt == ACCESS_PASSWORD:
+            reset_fails(uid)
+            act = state.get("act", "user")
+            labels = {"user": "никнейм", "email": "email", "phone": "телефон", "domain": "домен/IP"}
+            set_state(uid, {"step": "data", "act": act})
+            await m.answer(f"✅ OK. Введите {labels.get(act, 'данные')}:", reply_markup=KB, parse_mode="Markdown")
         else:
-            msg = await message.answer("❌ Неверный пароль. Попробуй снова.")
-            schedule_delete(msg)
+            fails = add_fail(uid)
+            if fails >= 3:
+                block_user(uid)
+                clear_state(uid)
+                await m.answer("🚫 **БАН 48 ЧАСОВ** (3 ошибки)", reply_markup=KB, parse_mode="Markdown")
+            else:
+                await m.answer(f"❌ Неверно. Осталось: {3-fails}", reply_markup=KB)
         return
 
-    # 2. Проверяем, ждем ли мы данные для поиска
-    if uid in pending_actions and pending_actions[uid].startswith("data_"):
-        action = pending_actions.pop(uid).replace("data_", "")
-        progress = await message.answer("🧠 **AI анализирует...**\n\n_10-30 секунд_")
+    # ШАГ 2: ДАННЫЕ (ПОИСК)
+    if state.get("step") == "data":
+        clear_state(uid) # Сразу очищаем, чтобы не зациклить
+        
+        progress = await m.answer("🧠 Думаю...", reply_markup=KB)
         try:
-            result = await osint_search(text)
-            resp = f"🕵️ **Результат: `{text}`**\n\n"
-            if result.get("ai_summary"):
-                resp += f"🧠 **AI-резюме:**\n{result['ai_summary'][:500]}\n\n"
-            if result.get("github"):
-                gh = result["github"]
-                resp += "🐙 **GitHub:**\n"
-                for k, v in gh.items():
-                    if v and v not in ("Не указано", "Скрыт", "N/A"):
-                        resp += f"  • {k}: `{v}`\n"
-                resp += "\n"
-            if result.get("telegram_channels"):
-                resp += "📢 **Telegram-каналы:**\n"
-                for ch in result["telegram_channels"][:3]:
-                    resp += f"  • {ch['title']} ({ch['subscribers']} подп.)\n"
-                resp += "\n"
-            if result.get("sources"):
-                resp += "📋 **Источники:**\n"
-                for s in result["sources"][:8]:
-                    t = s.get("title", "без названия")[:60]
-                    u = s.get("url", "")
-                    resp += f"  • [{t}]({u})\n"
-            if result.get("from_cache"):
-                resp += "\n_⚡ Результат из кэша_"
+            res = await osint_search(txt)
+            out = f"🕵️ **{txt}**\n\n"
+            if res.get("ai_summary"): out += f"🧠 {res['ai_summary'][:400]}\n\n"
+            if res.get("github"):
+                out += "🐙 **GitHub:**\n"
+                for k,v in res["github"].items():
+                    if v and v not in ("N/A", "Скрыт"): out += f"• {k}: `{v}`\n"
+                out += "\n"
+            if res.get("sources"):
+                out += "🔗 **Ссылки:**\n"
+                for s in res["sources"][:5]:
+                    out += f"• [{s.get('title','Link')[:40]}]({s.get('url','')})\n"
             
             await progress.delete()
-            out_msg = await message.answer(resp, parse_mode="Markdown", disable_web_page_preview=True)
-            schedule_delete(out_msg)
+            ans = await m.answer(out, reply_markup=KB, parse_mode="Markdown", disable_web_page_preview=True)
+            delete_later(ans)
         except Exception as e:
             await progress.delete()
-            err = await message.answer(f"❌ Ошибка поиска: {str(e)[:200]}")
-            schedule_delete(err)
+            await m.answer(f"❌ Error: {str(e)[:100]}", reply_markup=KB)
         return
 
-    # 3. Авто-роутер (если просто кинули текст без меню)
-    from agent import detect_target_type
-    ttype = detect_target_type(text)
-    pending_actions[uid] = ttype
-    msg = await message.answer("🔒 **Введите пароль доступа:**", parse_mode="Markdown")
-    schedule_delete(msg)
-
 @app.post(f"/{BOT_TOKEN}")
-async def webhook(request: Request):
+async def webhook(req: Request):
     try:
-        data = await request.json()
-        update = Update.model_validate(data, context={"bot": bot})
-        if update.message and update.message.from_user:
-            if not is_allowed(update.message.from_user.id):
-                logger.warning(f"🚫 BLOCKED: {update.message.from_user.id}")
-                return Response(content="blocked", status_code=403)
-        await dp.feed_update(bot, update)
-        return Response(content="ok", status_code=200)
+        data = await req.json()
+        upd = Update.model_validate(data, context={"bot": bot})
+        if upd.message and upd.message.from_user:
+            if not is_allowed(upd.message.from_user.id):
+                return Response(content="no", status_code=403)
+        await dp.feed_update(bot, upd)
+        return Response(content="ok")
     except Exception as e:
-        logger.error(f"Webhook error: {e}")
-        return Response(content="error", status_code=500)
+        logger.error(f"ERR: {e}")
+        return Response(content="err", status_code=500)
 
 @app.get("/")
 async def health():
-    return {"status": "ok", "bot": "LEGAL OSINT COMBAIН v5.3"}
+    return {"status": "ok"}
 
 if __name__ == "__main__":
     import uvicorn
