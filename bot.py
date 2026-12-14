@@ -1,8 +1,3 @@
-"""
-LEGAL OSINT COMBAIН v5.1
-Webhook-бот на Render.com с AI-агентом (Tavily + Serper).
-Пароль на каждый запрос, автоудаление через 5 мин, история под паролем.
-"""
 import os
 import asyncio
 import logging
@@ -14,6 +9,7 @@ from aiogram.utils.keyboard import ReplyKeyboardBuilder
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from contextlib import asynccontextmanager
 
 from config import BOT_TOKEN, ACCESS_PASSWORD, is_allowed
 from agent import osint_search, init_cache
@@ -21,26 +17,38 @@ from agent import osint_search, init_cache
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
-app = FastAPI()
-init_cache()
-
+# Глобальные переменные
 pending_actions = {}
+MENU_BUTTONS = {"👤 Никнейм", "📧 Email", "📱 Телефон", "🌐 Домен/IP", "📜 История", "🛡 OpSec", "❓ Помощь"}
 
-# === FSM ===
 class OSINTStates(StatesGroup):
     waiting_password = State()
     waiting_input = State()
     waiting_history_password = State()
 
-# === Кнопки меню (обычные строки, НЕ MagicFilter) ===
-MENU_BUTTONS = {
-    "👤 Никнейм", "📧 Email", "📱 Телефон",
-    "🌐 Домен/IP", "📜 История", "🛡 OpSec", "❓ Помощь",
-}
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    bot_instance = app.state.bot
+    url = os.environ.get("RENDER_EXTERNAL_URL", "")
+    if url:
+        webhook_url = f"{url}/{BOT_TOKEN}"
+        await bot_instance.set_webhook(webhook_url)
+        logger.info(f"✅ Webhook установлен: {webhook_url}")
+    else:
+        logger.warning("⚠️ RENDER_EXTERNAL_URL не найден!")
+    logger.info("🚀 LEGAL OSINT COMBAIН v5.2 запущен")
+    yield
+    # Shutdown
+    await bot_instance.session.close()
 
-# === Автоудаление ===
+app = FastAPI(lifespan=lifespan)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+app.state.bot = bot
+
+init_cache()
+
 async def auto_delete(msg: Message, delay: int = 300):
     try:
         await asyncio.sleep(delay)
@@ -51,7 +59,6 @@ async def auto_delete(msg: Message, delay: int = 300):
 def schedule_delete(msg: Message, delay: int = 300):
     asyncio.create_task(auto_delete(msg, delay))
 
-# === Клавиатура ===
 def get_main_keyboard():
     b = ReplyKeyboardBuilder()
     b.row(KeyboardButton(text="👤 Никнейм"), KeyboardButton(text="📧 Email"))
@@ -60,15 +67,13 @@ def get_main_keyboard():
     b.row(KeyboardButton(text="❓ Помощь"))
     return b.as_markup(resize_keyboard=True)
 
-# === /start и /help ===
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     msg = await message.answer(
-        "🕵️ **LEGAL OSINT COMBAIН v5.1**\n\n"
+        "🕵️ **LEGAL OSINT COMBAIН v5.2**\n\n"
         "🔒 Запросы под паролем\n"
         "🗑 Сообщения удаляются через 5 мин\n"
-        "📜 История под паролем\n"
         "🧠 AI ищет по всему интернету\n\n"
         "Выбери модуль:",
         reply_markup=get_main_keyboard(),
@@ -78,15 +83,9 @@ async def cmd_start(message: Message, state: FSMContext):
 
 @dp.message(Command("help"))
 async def cmd_help(message: Message):
-    msg = await message.answer(
-        "📖 **Как пользоваться**\n\n"
-        "Нажми кнопку → введи пароль → введи данные.\n"
-        "Или просто кинь ник/email/телефон/домен — бот сам определит.",
-        parse_mode="Markdown",
-    )
+    msg = await message.answer("📖 Нажми кнопку → пароль → данные.", parse_mode="Markdown")
     schedule_delete(msg)
 
-# === Кнопки: запрашивают пароль ===
 async def _ask_pw(message: Message, state: FSMContext, action: str):
     await state.clear()
     pending_actions[message.from_user.id] = action
@@ -112,25 +111,16 @@ async def ask_history(m: Message, s: FSMContext):
 
 @dp.message(F.text == "🛡 OpSec")
 async def opsec(m: Message):
-    msg = await m.answer(
-        "🛡 **Цифровая гигиена:**\n\n"
-        "1. Уникальные пароли (Bitwarden)\n"
-        "2. 2FA через TOTP (не SMS)\n"
-        "3. Скрой номер в Telegram\n"
-        "4. Проверь email на haveibeenpwned.com\n"
-        "5. Не используй один ник везде\n"
-        "6. Не грузи оригиналы фото (EXIF)"
-    )
+    msg = await m.answer("🛡 Используй уникальные пароли и 2FA.")
     schedule_delete(msg)
 
 @dp.message(F.text == "❓ Помощь")
 async def help_btn(m: Message): await cmd_help(m)
 
-# === Проверка пароля доступа ===
 @dp.message(OSINTStates.waiting_password)
 async def verify_password(message: Message, state: FSMContext):
     if message.text.strip() != ACCESS_PASSWORD:
-        msg = await message.answer("❌ **Отказано в доступе!**", parse_mode="Markdown")
+        msg = await message.answer("❌ **Отказано!**", parse_mode="Markdown")
         await state.clear()
         pending_actions.pop(message.from_user.id, None)
         schedule_delete(msg)
@@ -142,35 +132,34 @@ async def verify_password(message: Message, state: FSMContext):
         "phone": "✅ Пароль принят.\n\nВведите **номер телефона**:",
         "domain": "✅ Пароль принят.\n\nВведите **домен или IP**:",
     }
-    prompt = prompts.get(action, "⚠️ Ошибка. Нажми кнопку ещё раз.")
+    prompt = prompts.get(action, "⚠️ Ошибка.")
     msg = await message.answer(prompt, parse_mode="Markdown")
     await state.set_state(OSINTStates.waiting_input)
     schedule_delete(msg)
 
-# === Проверка пароля истории ===
 @dp.message(OSINTStates.waiting_history_password)
 async def verify_history(message: Message, state: FSMContext):
     if message.text.strip() != ACCESS_PASSWORD:
-        msg = await message.answer("❌ **Отказано в доступе!**", parse_mode="Markdown")
+        msg = await message.answer("❌ **Отказано!**", parse_mode="Markdown")
         await state.clear()
         schedule_delete(msg)
         return
-    conn = sqlite3.connect("cache.db")
-    rows = conn.execute(
-        'SELECT query, created_at FROM cache ORDER BY created_at DESC LIMIT 20'
-    ).fetchall()
-    conn.close()
-    if not rows:
-        msg = await message.answer("📭 История пуста.")
-    else:
-        out = "📜 **Последние запросы:**\n\n"
-        for i, (q, ts) in enumerate(rows, 1):
-            out += f"{i}. `{q}`\n   🕐 {ts[:16]}\n\n"
-        msg = await message.answer(out, parse_mode="Markdown")
+    try:
+        conn = sqlite3.connect("cache.db")
+        rows = conn.execute('SELECT query, created_at FROM cache ORDER BY created_at DESC LIMIT 20').fetchall()
+        conn.close()
+        if not rows:
+            msg = await message.answer("📭 История пуста.")
+        else:
+            out = "📜 **Последние запросы:**\n\n"
+            for i, (q, ts) in enumerate(rows, 1):
+                out += f"{i}. `{q}`\n   🕐 {ts[:16]}\n\n"
+            msg = await message.answer(out, parse_mode="Markdown")
+    except Exception as e:
+        msg = await message.answer(f"❌ Ошибка чтения истории: {e}")
     await state.clear()
     schedule_delete(msg)
 
-# === AI-поиск ===
 @dp.message(OSINTStates.waiting_input)
 async def process_input(message: Message, state: FSMContext):
     target = message.text.strip()
@@ -206,15 +195,10 @@ async def process_input(message: Message, state: FSMContext):
         schedule_delete(out)
     except Exception as e:
         await progress.delete()
-        err = await message.answer(f"❌ Ошибка: {str(e)[:200]}")
+        err = await message.answer(f"❌ Ошибка поиска: {str(e)[:200]}")
         schedule_delete(err)
 
-# === Авто-режим (ИСПРАВЛЕНО: ~F.text.in_(...) вместо `not in set`) ===
-@dp.message(
-    F.text
-    & ~F.text.startswith("/")
-    & ~F.text.in_(list(MENU_BUTTONS))
-)
+@dp.message(F.text & ~F.text.startswith("/") & ~F.text.in_(list(MENU_BUTTONS)))
 async def auto_router(message: Message, state: FSMContext):
     if await state.get_state():
         return
@@ -225,37 +209,31 @@ async def auto_router(message: Message, state: FSMContext):
     await state.set_state(OSINTStates.waiting_password)
     schedule_delete(msg)
 
-# === Отмена ===
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
     msg = await message.answer("✅ Отменено.", reply_markup=get_main_keyboard())
     schedule_delete(msg)
 
-# === Webhook ===
 @app.post(f"/{BOT_TOKEN}")
 async def webhook(request: Request):
-    data = await request.json()
-    update = Update.de_json(data, bot)
-    if update.message and update.message.from_user:
-        if not is_allowed(update.message.from_user.id):
-            logger.warning(f"🚫 BLOCKED: {update.message.from_user.id}")
-            return Response(content="blocked", status_code=403)
-    await dp.feed_update(bot, update)
-    return Response(content="ok", status_code=200)
+    try:
+        data = await request.json()
+        update = Update.model_validate(data, context={"bot": bot})
+        if update.message and update.message.from_user:
+            if not is_allowed(update.message.from_user.id):
+                logger.warning(f"🚫 BLOCKED: {update.message.from_user.id}")
+                return Response(content="blocked", status_code=403)
+        await dp.feed_update(bot, update)
+        return Response(content="ok", status_code=200)
+    except Exception as e:
+        logger.error(f"Webhook error: {e}")
+        return Response(content="error", status_code=500)
 
 @app.get("/")
 async def health():
-    return {"status": "ok", "bot": "LEGAL OSINT COMBAIН v5.1"}
-
-@app.on_event("startup")
-async def on_startup():
-    url = os.environ.get("RENDER_EXTERNAL_URL", "")
-    if url:
-        await bot.set_webhook(f"{url}/{BOT_TOKEN}")
-        logger.info("✅ Webhook установлен")
-    logger.info("🚀 LEGAL OSINT COMBAIН v5.1 запущен")
+    return {"status": "ok", "bot": "LEGAL OSINT COMBAIН v5.2"}
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
