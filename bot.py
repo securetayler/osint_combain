@@ -8,7 +8,6 @@ from aiogram.types import Message, Update, KeyboardButton
 from aiogram.utils.keyboard import ReplyKeyboardBuilder
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
 from contextlib import asynccontextmanager
 
 from config import BOT_TOKEN, ACCESS_PASSWORD, is_allowed
@@ -17,36 +16,25 @@ from agent import osint_search, init_cache
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Глобальные переменные
 pending_actions = {}
 MENU_BUTTONS = {"👤 Никнейм", "📧 Email", "📱 Телефон", "🌐 Домен/IP", "📜 История", "🛡 OpSec", "❓ Помощь"}
 
-class OSINTStates(StatesGroup):
-    waiting_password = State()
-    waiting_input = State()
-    waiting_history_password = State()
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
     bot_instance = app.state.bot
     url = os.environ.get("RENDER_EXTERNAL_URL", "")
     if url:
         webhook_url = f"{url}/{BOT_TOKEN}"
         await bot_instance.set_webhook(webhook_url)
         logger.info(f"✅ Webhook установлен: {webhook_url}")
-    else:
-        logger.warning("⚠️ RENDER_EXTERNAL_URL не найден!")
-    logger.info("🚀 LEGAL OSINT COMBAIН v5.2 запущен")
+    logger.info("🚀 LEGAL OSINT COMBAIН v5.3 запущен")
     yield
-    # Shutdown
     await bot_instance.session.close()
 
 app = FastAPI(lifespan=lifespan)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 app.state.bot = bot
-
 init_cache()
 
 async def auto_delete(msg: Message, delay: int = 300):
@@ -68,10 +56,9 @@ def get_main_keyboard():
     return b.as_markup(resize_keyboard=True)
 
 @dp.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext):
-    await state.clear()
+async def cmd_start(message: Message):
     msg = await message.answer(
-        "🕵️ **LEGAL OSINT COMBAIН v5.2**\n\n"
+        "🕵️ **LEGAL OSINT COMBAIН v5.3**\n\n"
         "🔒 Запросы под паролем\n"
         "🗑 Сообщения удаляются через 5 мин\n"
         "🧠 AI ищет по всему интернету\n\n"
@@ -81,138 +68,126 @@ async def cmd_start(message: Message, state: FSMContext):
     )
     schedule_delete(msg)
 
-@dp.message(Command("help"))
-async def cmd_help(message: Message):
-    msg = await message.answer("📖 Нажми кнопку → пароль → данные.", parse_mode="Markdown")
-    schedule_delete(msg)
-
-async def _ask_pw(message: Message, state: FSMContext, action: str):
-    await state.clear()
-    pending_actions[message.from_user.id] = action
-    msg = await message.answer("🔒 **Введите пароль доступа:**", parse_mode="Markdown")
-    await state.set_state(OSINTStates.waiting_password)
-    schedule_delete(msg)
-
-@dp.message(F.text == "👤 Никнейм")
-async def ask_username(m, s): await _ask_pw(m, s, "username")
-@dp.message(F.text == "📧 Email")
-async def ask_email(m, s): await _ask_pw(m, s, "email")
-@dp.message(F.text == "📱 Телефон")
-async def ask_phone(m, s): await _ask_pw(m, s, "phone")
-@dp.message(F.text == "🌐 Домен/IP")
-async def ask_domain(m, s): await _ask_pw(m, s, "domain")
-
-@dp.message(F.text == "📜 История")
-async def ask_history(m: Message, s: FSMContext):
-    await s.clear()
-    msg = await m.answer("🔒 **Пароль для истории:**", parse_mode="Markdown")
-    await s.set_state(OSINTStates.waiting_history_password)
-    schedule_delete(msg)
-
-@dp.message(F.text == "🛡 OpSec")
-async def opsec(m: Message):
-    msg = await m.answer("🛡 Используй уникальные пароли и 2FA.")
-    schedule_delete(msg)
-
-@dp.message(F.text == "❓ Помощь")
-async def help_btn(m: Message): await cmd_help(m)
-
-@dp.message(OSINTStates.waiting_password)
-async def verify_password(message: Message, state: FSMContext):
-    if message.text.strip() != ACCESS_PASSWORD:
-        msg = await message.answer("❌ **Отказано!**", parse_mode="Markdown")
-        await state.clear()
-        pending_actions.pop(message.from_user.id, None)
+# === УПРОЩЕННАЯ ЛОГИКА ПАРОЛЯ (БЕЗ FSM) ===
+@dp.message(F.text.in_(list(MENU_BUTTONS)))
+async def menu_handler(message: Message):
+    text = message.text
+    if text == "🛡 OpSec":
+        msg = await message.answer("🛡 Используй уникальные пароли и 2FA.")
         schedule_delete(msg)
         return
-    action = pending_actions.pop(message.from_user.id, None)
-    prompts = {
-        "username": "✅ Пароль принят.\n\nВведите **никнейм**:",
-        "email": "✅ Пароль принят.\n\nВведите **email**:",
-        "phone": "✅ Пароль принят.\n\nВведите **номер телефона**:",
-        "domain": "✅ Пароль принят.\n\nВведите **домен или IP**:",
+    if text == "❓ Помощь":
+        msg = await message.answer("📖 Нажми кнопку → введи пароль → введи данные.")
+        schedule_delete(msg)
+        return
+    if text == "📜 История":
+        # Для истории тоже нужен пароль, но обработаем отдельно
+        pending_actions[message.from_user.id] = "history_pw"
+        msg = await message.answer("🔒 **Введите пароль для истории:**", parse_mode="Markdown")
+        schedule_delete(msg)
+        return
+    
+    # Для всех остальных модулей
+    action_map = {
+        "👤 Никнейм": "username", "📧 Email": "email",
+        "📱 Телефон": "phone", "🌐 Домен/IP": "domain"
     }
-    prompt = prompts.get(action, "⚠️ Ошибка.")
-    msg = await message.answer(prompt, parse_mode="Markdown")
-    await state.set_state(OSINTStates.waiting_input)
-    schedule_delete(msg)
-
-@dp.message(OSINTStates.waiting_history_password)
-async def verify_history(message: Message, state: FSMContext):
-    if message.text.strip() != ACCESS_PASSWORD:
-        msg = await message.answer("❌ **Отказано!**", parse_mode="Markdown")
-        await state.clear()
-        schedule_delete(msg)
-        return
-    try:
-        conn = sqlite3.connect("cache.db")
-        rows = conn.execute('SELECT query, created_at FROM cache ORDER BY created_at DESC LIMIT 20').fetchall()
-        conn.close()
-        if not rows:
-            msg = await message.answer("📭 История пуста.")
-        else:
-            out = "📜 **Последние запросы:**\n\n"
-            for i, (q, ts) in enumerate(rows, 1):
-                out += f"{i}. `{q}`\n   🕐 {ts[:16]}\n\n"
-            msg = await message.answer(out, parse_mode="Markdown")
-    except Exception as e:
-        msg = await message.answer(f"❌ Ошибка чтения истории: {e}")
-    await state.clear()
-    schedule_delete(msg)
-
-@dp.message(OSINTStates.waiting_input)
-async def process_input(message: Message, state: FSMContext):
-    target = message.text.strip()
-    await state.clear()
-    progress = await message.answer("🧠 **AI анализирует...**\n\n_10-30 секунд_")
-    try:
-        result = await osint_search(target)
-        resp = f"🕵️ **Результат: `{target}`**\n\n"
-        if result.get("ai_summary"):
-            resp += f"🧠 **AI-резюме:**\n{result['ai_summary'][:500]}\n\n"
-        if result.get("github"):
-            gh = result["github"]
-            resp += "🐙 **GitHub:**\n"
-            for k, v in gh.items():
-                if v and v not in ("Не указано", "Скрыт", "N/A"):
-                    resp += f"  • {k}: `{v}`\n"
-            resp += "\n"
-        if result.get("telegram_channels"):
-            resp += "📢 **Telegram-каналы:**\n"
-            for ch in result["telegram_channels"][:3]:
-                resp += f"  • {ch['title']} ({ch['subscribers']} подп.)\n"
-            resp += "\n"
-        if result.get("sources"):
-            resp += "📋 **Источники:**\n"
-            for s in result["sources"][:8]:
-                t = s.get("title", "без названия")[:60]
-                u = s.get("url", "")
-                resp += f"  • [{t}]({u})\n"
-        if result.get("from_cache"):
-            resp += "\n_⚡ Результат из кэша_"
-        await progress.delete()
-        out = await message.answer(resp, parse_mode="Markdown", disable_web_page_preview=True)
-        schedule_delete(out)
-    except Exception as e:
-        await progress.delete()
-        err = await message.answer(f"❌ Ошибка поиска: {str(e)[:200]}")
-        schedule_delete(err)
-
-@dp.message(F.text & ~F.text.startswith("/") & ~F.text.in_(list(MENU_BUTTONS)))
-async def auto_router(message: Message, state: FSMContext):
-    if await state.get_state():
-        return
-    from agent import detect_target_type
-    ttype = detect_target_type(message.text.strip())
-    pending_actions[message.from_user.id] = ttype
+    pending_actions[message.from_user.id] = action_map.get(text, "username")
     msg = await message.answer("🔒 **Введите пароль доступа:**", parse_mode="Markdown")
-    await state.set_state(OSINTStates.waiting_password)
     schedule_delete(msg)
 
-@dp.message(Command("cancel"))
-async def cancel(message: Message, state: FSMContext):
-    await state.clear()
-    msg = await message.answer("✅ Отменено.", reply_markup=get_main_keyboard())
+@dp.message(F.text)
+async def catch_all(message: Message):
+    uid = message.from_user.id
+    text = message.text.strip()
+    
+    # 1. Проверяем, ждем ли мы пароль
+    if uid in pending_actions and pending_actions[uid].endswith("_pw"):
+        if text == ACCESS_PASSWORD:
+            pending_actions.pop(uid)
+            # Показываем историю
+            try:
+                conn = sqlite3.connect("cache.db")
+                rows = conn.execute('SELECT query, created_at FROM cache ORDER BY created_at DESC LIMIT 10').fetchall()
+                conn.close()
+                if not rows:
+                    out = "📭 История пуста."
+                else:
+                    out = "📜 **Последние запросы:**\n\n"
+                    for i, (q, ts) in enumerate(rows, 1):
+                        out += f"{i}. `{q}`\n   🕐 {ts[:16]}\n\n"
+            except Exception as e:
+                out = f"❌ Ошибка: {e}"
+            msg = await message.answer(out, parse_mode="Markdown")
+            schedule_delete(msg)
+        else:
+            msg = await message.answer("❌ Неверный пароль.")
+            pending_actions.pop(uid)
+            schedule_delete(msg)
+        return
+
+    if uid in pending_actions:
+        action = pending_actions.pop(uid)
+        if text == ACCESS_PASSWORD:
+            prompts = {
+                "username": "✅ Пароль принят.\n\nВведите **никнейм**:",
+                "email": "✅ Пароль принят.\n\nВведите **email**:",
+                "phone": "✅ Пароль принят.\n\nВведите **номер телефона**:",
+                "domain": "✅ Пароль принят.\n\nВведите **домен или IP**:",
+            }
+            msg = await message.answer(prompts.get(action, "✅ Принят.\n\nВведите данные:"), parse_mode="Markdown")
+            # Сохраняем, что теперь ждем данные
+            pending_actions[uid] = f"data_{action}"
+            schedule_delete(msg)
+        else:
+            msg = await message.answer("❌ Неверный пароль. Попробуй снова.")
+            schedule_delete(msg)
+        return
+
+    # 2. Проверяем, ждем ли мы данные для поиска
+    if uid in pending_actions and pending_actions[uid].startswith("data_"):
+        action = pending_actions.pop(uid).replace("data_", "")
+        progress = await message.answer("🧠 **AI анализирует...**\n\n_10-30 секунд_")
+        try:
+            result = await osint_search(text)
+            resp = f"🕵️ **Результат: `{text}`**\n\n"
+            if result.get("ai_summary"):
+                resp += f"🧠 **AI-резюме:**\n{result['ai_summary'][:500]}\n\n"
+            if result.get("github"):
+                gh = result["github"]
+                resp += "🐙 **GitHub:**\n"
+                for k, v in gh.items():
+                    if v and v not in ("Не указано", "Скрыт", "N/A"):
+                        resp += f"  • {k}: `{v}`\n"
+                resp += "\n"
+            if result.get("telegram_channels"):
+                resp += "📢 **Telegram-каналы:**\n"
+                for ch in result["telegram_channels"][:3]:
+                    resp += f"  • {ch['title']} ({ch['subscribers']} подп.)\n"
+                resp += "\n"
+            if result.get("sources"):
+                resp += "📋 **Источники:**\n"
+                for s in result["sources"][:8]:
+                    t = s.get("title", "без названия")[:60]
+                    u = s.get("url", "")
+                    resp += f"  • [{t}]({u})\n"
+            if result.get("from_cache"):
+                resp += "\n_⚡ Результат из кэша_"
+            
+            await progress.delete()
+            out_msg = await message.answer(resp, parse_mode="Markdown", disable_web_page_preview=True)
+            schedule_delete(out_msg)
+        except Exception as e:
+            await progress.delete()
+            err = await message.answer(f"❌ Ошибка поиска: {str(e)[:200]}")
+            schedule_delete(err)
+        return
+
+    # 3. Авто-роутер (если просто кинули текст без меню)
+    from agent import detect_target_type
+    ttype = detect_target_type(text)
+    pending_actions[uid] = ttype
+    msg = await message.answer("🔒 **Введите пароль доступа:**", parse_mode="Markdown")
     schedule_delete(msg)
 
 @app.post(f"/{BOT_TOKEN}")
@@ -232,7 +207,7 @@ async def webhook(request: Request):
 
 @app.get("/")
 async def health():
-    return {"status": "ok", "bot": "LEGAL OSINT COMBAIН v5.2"}
+    return {"status": "ok", "bot": "LEGAL OSINT COMBAIН v5.3"}
 
 if __name__ == "__main__":
     import uvicorn
