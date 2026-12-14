@@ -7,3 +7,4 @@ venv/
 reports/
 *.swp
 fly.toml.save
+.python-version
